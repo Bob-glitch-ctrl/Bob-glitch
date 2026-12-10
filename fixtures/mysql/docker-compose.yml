@@ -1,0 +1,6 @@
+services:
+  db:
+    image: mysql:8.0.36
+    environment:
+      MYSQL_DATABASE: app
+      MYSQL_ROOT_PASSWORD: example
