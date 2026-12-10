@@ -14,3 +14,4 @@ CREATE TABLE orders (
 
 -- Deliberately no index on orders.customer_id or orders.created_at.
 CREATE INDEX ix_orders_status ON orders (status);
+-- e2e touch: t3
