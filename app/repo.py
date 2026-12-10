@@ -9,3 +9,8 @@ def count_orders(cur):
 def get_customer(cur, customer_id):
     cur.execute("SELECT id, email FROM customers WHERE id = %s", (customer_id,))
     return cur.fetchone()
+
+
+def orders_by_status(cur, status):
+    cur.execute("SELECT id, total FROM orders WHERE status = %s ORDER BY total", (status,))
+    return cur.fetchall()
