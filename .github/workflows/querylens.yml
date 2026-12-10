@@ -1,0 +1,125 @@
+name: QueryLens SQL review
+
+# Trigger on pull_request events that may add or change SQL / ORM code.
+# Fork PRs do not receive secrets; the workflow detects this and skips gracefully.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      # Raw SQL
+      - '**/*.sql'
+      # Python ORM / raw psycopg / SQLAlchemy / Django
+      - '**/*.py'
+      # Java / Kotlin ORM (Hibernate / JPA)
+      - '**/*.java'
+      - '**/*.kt'
+      # TypeScript / JavaScript ORM (TypeORM / Prisma)
+      - '**/*.ts'
+      - '**/*.js'
+      # Prisma schema
+      - '**/schema.prisma'
+      # Migration files
+      - '**/migrations/**'
+      - '**/db/migrate/**'
+      - '**/flyway/**'
+      - '**/liquibase/**'
+
+# Minimal permissions: contents read to pull the diff; pull-requests write for the
+# report comment; issues write for the same (GitHub uses the issue-comment API).
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  querylens:
+    name: QueryLens review
+    runs-on: ubuntu-latest
+    # Total timeout: sandbox TTL (30 min) + orchestration + polling headroom = 40 min.
+    timeout-minutes: 40
+
+    steps:
+      # ------------------------------------------------------------------ #
+      # 0. Skip for fork PRs (no secrets available)                         #
+      # ------------------------------------------------------------------ #
+      - name: Skip fork PRs
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::notice title=QueryLens skipped::Fork PRs do not receive repository secrets. \
+          QueryLens cannot run. Push from the base repo to get a SQL review."
+          echo "QUERYLENS_SKIPPED=true" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------ #
+      # 1. Check required secrets (non-fork PRs only)                       #
+      # ------------------------------------------------------------------ #
+      - name: Check required secrets
+        if: env.QUERYLENS_SKIPPED != 'true'
+        env:
+          _URL: ${{ secrets.ORCHESTRATE_URL }}
+          _KEY: ${{ secrets.ORCHESTRATE_API_KEY }}
+        run: |
+          if [ -z "$_URL" ] || [ -z "$_KEY" ]; then
+            echo "::notice title=QueryLens skipped::ORCHESTRATE_URL or ORCHESTRATE_API_KEY \
+          secret is not set. Add them in Settings > Secrets and variables > Actions."
+            echo "QUERYLENS_SKIPPED=true" >> "$GITHUB_ENV"
+          fi
+
+      # ------------------------------------------------------------------ #
+      # 2. Check out repo (needed to read config / schema / migration files) #
+      # ------------------------------------------------------------------ #
+      - name: Check out repository
+        if: env.QUERYLENS_SKIPPED != 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------------ #
+      # 3. Collect PR context and write querylens_input.json                #
+      # ------------------------------------------------------------------ #
+      - name: Collect PR context
+        if: env.QUERYLENS_SKIPPED != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python querylens/ci/collect_pr_context.py
+
+      # ------------------------------------------------------------------ #
+      # 4. Run QueryLens via the Orchestrate Runs API                       #
+      # ------------------------------------------------------------------ #
+      - name: Run QueryLens agent
+        if: env.QUERYLENS_SKIPPED != 'true'
+        env:
+          ORCHESTRATE_URL: ${{ secrets.ORCHESTRATE_URL }}
+          ORCHESTRATE_API_KEY: ${{ secrets.ORCHESTRATE_API_KEY }}
+        # poll_timeout_seconds is 35 min (sandbox TTL 30 min + 5 min buffer)
+        run: |
+          python querylens/ci/run_agent.py \
+            --input querylens_input.json \
+            --output querylens_output.json \
+            --poll-timeout 2100
+
+      # ------------------------------------------------------------------ #
+      # 5. Write job summary                                                 #
+      # ------------------------------------------------------------------ #
+      - name: Write job summary
+        if: env.QUERYLENS_SKIPPED != 'true' && always()
+        run: python querylens/ci/write_summary.py querylens_output.json >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------ #
+      # 6. Sandbox cleanup (always, even on failure or cancellation)        #
+      # ------------------------------------------------------------------ #
+      - name: Cleanup sandboxes
+        if: always() && env.QUERYLENS_SKIPPED != 'true'
+        env:
+          IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+          CE_REGION: ${{ secrets.CE_REGION }}
+          CE_PROJECT_ID: ${{ secrets.CE_PROJECT_ID }}
+          PR_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python querylens/ci/cleanup_sandboxes.py \
+            --repo "$PR_REPO" \
+            --pr "$PR_NUMBER"
